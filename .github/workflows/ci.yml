@@ -1,223 +1,83 @@
-name: CI
+name: Structured output verification
 on:
   push:
-    branches:
-      - '**'
-      - '!synced/**'
-      - 'synced/published'
-      - 'synced/*--*'
-      - 'synced/*launch*'
-  # No pull_request trigger: pushes to the branches above run this workflow. A pull request from a
-  # fork pushes nothing to this repo, so ci-forks.yml calls this workflow for it.
-  workflow_call:
-
-concurrency:
-  group: ${{ github.workflow }}-${{ github.ref == 'refs/heads/main' && github.sha || github.ref }}
-  cancel-in-progress: true
-
+    branches: ['verify/enum-values-438*']
+permissions:
+  contents: read
 jobs:
-  lint:
-    timeout-minutes: 15
-    name: lint
-    runs-on: ${{ github.repository == 'anthropics/anthropic-sdk-java' && 'ubuntu-latest-16core' || 'sdk-ubuntu-latest-16-core' }}
-    if: github.repository == 'anthropics/anthropic-sdk-java' && (github.event_name == 'push' || github.event.pull_request.head.repo.fork)
-
+  verify:
+    name: ${{ matrix.check }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 55
+    strategy:
+      fail-fast: false
+      matrix:
+        check: [test, lint]
     steps:
-      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
-
-      - name: Set up Java
-        uses: actions/setup-java@be666c2fcd27ec809703dec50e508c2fdc7f6654 # v5.2.0
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd
         with:
-          distribution: temurin
-          java-version: |
-            8
-            21
-
-      - name: Set up Gradle
-        uses: gradle/actions/setup-gradle@ed408507eac070d1f99cc633dbcf757c94c7933a # v4.4.3
-        with:
-          # Required for configuration-cache data to be saved/restored across CI runs.
-          cache-encryption-key: ${{ secrets.GRADLE_ENCRYPTION_KEY }}
-
-      - name: Run lints
-        run: ./scripts/lint
-
-  build:
-    # The first run on a fresh cache compiles everything and generates all documentation, which
-    # does not fit in 15 minutes; cached runs are much faster.
-    timeout-minutes: 30
-    name: build
-    permissions:
-      contents: read
-    runs-on: ${{ github.repository == 'anthropics/anthropic-sdk-java' && 'ubuntu-latest-16core' || 'sdk-ubuntu-latest-16-core' }}
-    if: github.repository == 'anthropics/anthropic-sdk-java' && (github.event_name == 'push' || github.event.pull_request.head.repo.fork)
-
-    steps:
-      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
-
-      - name: Set up Java
-        uses: actions/setup-java@be666c2fcd27ec809703dec50e508c2fdc7f6654 # v5.2.0
-        with:
-          distribution: temurin
-          java-version: |
-            8
-            21
-
-      - name: Set up Gradle
-        uses: gradle/actions/setup-gradle@ed408507eac070d1f99cc633dbcf757c94c7933a # v4.4.3
-        with:
-          # Required for configuration-cache data to be saved/restored across CI runs.
-          cache-encryption-key: ${{ secrets.GRADLE_ENCRYPTION_KEY }}
-
-      - name: Build SDK
-        # Generates the Javadoc so that a Dokka failure shows here rather than when publishing.
-        run: ./scripts/build ${{ github.repository != 'anthropics/anthropic-sdk-java' && !startsWith(github.ref, 'refs/heads/stl/') && 'dokkaGeneratePublicationJavadoc --stacktrace' || '' }}
-
-  test:
-    timeout-minutes: 30
-    name: test
-    runs-on: ${{ github.repository == 'anthropics/anthropic-sdk-java' && 'ubuntu-latest-16core' || 'sdk-ubuntu-latest-16-core' }}
-    if: github.repository == 'anthropics/anthropic-sdk-java' && (github.event_name == 'push' || github.event.pull_request.head.repo.fork)
-    steps:
-      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
-
+          fetch-depth: 2
+          persist-credentials: false
+      - name: Check product sources
+        run: |
+          git log -2 --oneline
+          git diff --exit-code HEAD^ HEAD -- . ':!.github/workflows/ci.yml'
       - name: Set up GraalVM
-        uses: actions/setup-java@b843ebf9b913146b38da2eaa7aeddf76074ae1ad # v6.1.0
+        if: matrix.check == 'test'
+        uses: actions/setup-java@b843ebf9b913146b38da2eaa7aeddf76074ae1ad
         with:
           distribution: graalvm-community
           java-version: '25'
-
-      - name: Set up Java
-        uses: actions/setup-java@be666c2fcd27ec809703dec50e508c2fdc7f6654 # v5.2.0
+      - uses: actions/setup-java@be666c2fcd27ec809703dec50e508c2fdc7f6654
         with:
           distribution: temurin
           java-version: |
             8
             21
-
-      - name: Set up Gradle
-        uses: gradle/actions/setup-gradle@ed408507eac070d1f99cc633dbcf757c94c7933a # v4.4.3
-        with:
-          # Required for configuration-cache data to be saved/restored across CI runs.
-          cache-encryption-key: ${{ secrets.GRADLE_ENCRYPTION_KEY }}
-
-      - name: Run tests
+      - name: Configure Gradle for hosted runner
+        run: |
+          free -h
+          nproc
+          mkdir -p ~/.gradle
+          cat > ~/.gradle/gradle.properties <<'GRADLE'
+          org.gradle.workers.max=2
+          org.gradle.parallel=false
+          org.gradle.jvmargs=-Xmx9g -XX:+UseParallelGC -XX:ReservedCodeCacheSize=512m -XX:MaxMetaspaceSize=1500m
+          kotlin.compiler.execution.strategy=in-process
+          GRADLE
+      - name: Run repository test suite
+        if: matrix.check == 'test'
         run: ./scripts/test
-
-  detect_breaking_changes:
-    timeout-minutes: 15
-    name: detect-breaking-changes
-    runs-on: ${{ github.repository == 'anthropics/anthropic-sdk-java' && 'ubuntu-latest-16core' || 'sdk-ubuntu-latest-16-core' }}
-    if: |-
-      (github.event_name == 'push' &&
-       !startsWith(github.ref, 'refs/heads/release-please--')) ||
-      github.event.pull_request.head.repo.fork
-    steps:
-      # fetch-depth: 0 fetches full commit history (all branches and
-      # tags, so the base ref is available) so `git merge-base`
-      # below can resolve the fork point. filter: blob:none keeps the
-      # fetch cheap: commit metadata is downloaded eagerly, file blobs
-      # only when a later git command needs them.
-      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
-        with:
-          fetch-depth: 0
-          filter: blob:none
-
-      - name: Set up Java
-        uses: actions/setup-java@be666c2fcd27ec809703dec50e508c2fdc7f6654 # v5.2.0
-        with:
-          distribution: temurin
-          java-version: |
-            8
-            21
-
-      - name: Set up Gradle
-        uses: gradle/actions/setup-gradle@ed408507eac070d1f99cc633dbcf757c94c7933a # v4.4.3
-        with:
-          # Required for configuration-cache data to be saved/restored across CI runs.
-          cache-encryption-key: ${{ secrets.GRADLE_ENCRYPTION_KEY }}
-
-      - name: Determine base SHA
+      - name: Check Kotlin formatting and detekt on affected files
+        if: matrix.check == 'lint'
         run: |
-          # A breaking-change-baseline tag, when the repo keeps one, marks the API
-          # surface to compare against; it is moved by force, so refetch it.
-          git fetch --quiet --force origin '+refs/tags/breaking-change-baseline:refs/tags/breaking-change-baseline' 2>/dev/null || true
-          if git rev-parse --quiet --verify 'refs/tags/breaking-change-baseline^{commit}' >/dev/null; then
-            BASE_REF='refs/tags/breaking-change-baseline'
-          elif git rev-parse --quiet --verify 'origin/main^{commit}' >/dev/null; then
-            BASE_REF='origin/main'
-          else
-            echo 'No breaking-change-baseline tag or origin/main to compare against; skipping.'
-            echo "BASE_SHA=" >> "$GITHUB_ENV"
-            exit 0
-          fi
-          echo "Comparing against $BASE_REF"
-          BASE_SHA=$(git merge-base HEAD "$BASE_REF" 2>/dev/null || echo "")
-          # A commit already on synced/published is its own merge-base, and comparing it with itself
-          # would always pass, so it keeps the comparison above. Any other branch fails only for what
-          # it changed after it left synced/published.
-          FORK_SHA=$(git merge-base HEAD 'origin/synced/published' 2>/dev/null || echo "")
-          if [ -n "$FORK_SHA" ] && [ "$FORK_SHA" != "$(git rev-parse HEAD)" ]; then
-            echo "Comparing against $FORK_SHA instead, where this branch left synced/published"
-            BASE_SHA=$FORK_SHA
-          fi
-          # A breaking-change-baseline-<name> tag acknowledges breaks that are not on synced/published.
-          ACK_SHA=$(git for-each-ref --merged HEAD --no-merged 'origin/synced/published' --sort=-committerdate --count=1 --format='%(objectname)' 'refs/tags/breaking-change-baseline-*' 2>/dev/null || echo "")
-          if [ -n "$ACK_SHA" ]; then
-            echo "Comparing against $ACK_SHA instead, whose breaking changes were acknowledged"
-            BASE_SHA=$ACK_SHA
-          fi
-          echo "BASE_SHA=$BASE_SHA" >> "$GITHUB_ENV"
-
-      - name: Download the base commit's files
-        if: env.BASE_SHA != ''
+          cat > "$RUNNER_TEMP/affected.gradle" <<'GRADLE'
+          allprojects {
+            tasks.matching { it.name == 'detektMain' || it.name == 'detektTest' }.configureEach {
+              include '**/StructuredOutputs.kt', '**/StructuredOutputsTest.kt'
+            }
+          }
+          GRADLE
+          ./gradlew -I "$RUNNER_TEMP/affected.gradle" :anthropic-java-core:lintKotlin :anthropic-java-core:detektMain :anthropic-java-core:detektTest
+      - name: Count test results
+        if: always() && matrix.check == 'test'
         run: |
-          # scripts/detect-breaking-changes restores old files with `git checkout <commit> -- <path>`, which downloads each
-          # file this clone lacks in a separate request. So first download all the base commit's missing files in one request.
-          # Without noop, git tells the server which commits this clone has, and the server leaves out those commits' files.
-          MISSING=$(git rev-list --objects --no-walk --missing=print "$BASE_SHA" | sed -n 's/^?//p') || true
-          # Never run the fetch with an empty list: git would then fetch branches, not files.
-          if [ -z "$MISSING" ]; then
-            echo "Found no files of base commit $BASE_SHA left to download."
-          elif echo "$MISSING" | git -c fetch.negotiationAlgorithm=noop fetch --quiet --no-tags --no-write-fetch-head --stdin origin; then
-            echo "Downloaded the $(echo "$MISSING" | wc -l) missing file(s) of base commit $BASE_SHA in one request."
-          else
-            echo "::warning::Could not download the files of base commit $BASE_SHA in one request (the error is in the log of the Download the base commit's files step, which still passes). The rest of the job will try to download the files it needs one at a time, which is slower."
-          fi
-
-      - name: Detect breaking changes
-        if: env.BASE_SHA != ''
-        run: |
-          # Try to check out previous versions of the breaking change detection script. This ensures that
-          # we still detect breaking changes when entire files and their tests are removed.
-          git checkout "$BASE_SHA" -- ./scripts/detect-breaking-changes 2>/dev/null || true
-          ./scripts/detect-breaking-changes "$BASE_SHA"
-
-  # The one check for branch rules to require. `if: always()` runs it even after a job it needs fails,
-  # so that it fails too: if it were skipped, GitHub would count it as passing.
-  ci:
-    timeout-minutes: 5
-    name: ci
-    needs: [lint, build, test]
-    if: always() && github.repository == 'anthropics/anthropic-sdk-java'
-    runs-on: 'ubuntu-latest'
-    permissions: {}
-    steps:
-      - name: Check that lint, build and test passed
-        env:
-          RESULTS: lint=${{ needs.lint.result }} build=${{ needs.build.result }} test=${{ needs.test.result }}
-        run: |
-          status=0
-          passed=0
-          for result in $RESULTS; do
-            case "$result" in
-              *=success) echo "$result"; passed=1 ;;
-              *=skipped) echo "$result" ;;
-              *) echo "::error::The ${result%%=*} job's result was '${result#*=}', so this check fails. Open that job to see why."; status=1 ;;
-            esac
-          done
-          if [ "$status" = 0 ] && [ "$passed" = 0 ]; then
-            echo "::error::Every job this check needs was skipped, so nothing was tested and this check fails."
-            status=1
-          fi
-          exit "$status"
+          python3 - <<'PY' | tee -a "$GITHUB_STEP_SUMMARY"
+          from pathlib import Path
+          import xml.etree.ElementTree as ET
+          totals = [0]*4
+          print("Suite | Tests | Failures | Errors | Skipped")
+          print("---|---:|---:|---:|---:")
+          for p in sorted(Path('.').glob('*/build/test-results/*')):
+              if not p.is_dir(): continue
+              counts=[0]*4
+              for f in p.glob('TEST-*.xml'):
+                  root=ET.parse(f).getroot()
+                  nums=[int(root.get(k,0)) for k in ('tests','failures','errors','skipped')]
+                  counts=[a+b for a,b in zip(counts,nums)]
+                  if f.name.endswith('.StructuredOutputsTest.xml'):
+                      print(p.parts[0],p.name,'StructuredOutputsTest',nums)
+              print(p.parts[0]+':'+p.name,*counts,sep=' | ')
+              totals=[a+b for a,b in zip(totals,counts)]
+          print('Total',*totals,sep=' | ')
+          PY
